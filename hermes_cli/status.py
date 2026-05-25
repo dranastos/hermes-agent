@@ -22,6 +22,15 @@ from hermes_cli.vercel_auth import describe_vercel_auth
 from hermes_constants import OPENROUTER_MODELS_URL
 from tools.tool_backend_helpers import managed_nous_tools_enabled
 
+try:
+    from hermes_state import SessionDB
+    from agent.skill_health.status import render_skill_health_status
+    from agent.skill_health.storage import SkillHealthStorage
+except Exception:
+    SessionDB = None
+    SkillHealthStorage = None
+    render_skill_health_status = None
+
 def check_mark(ok: bool) -> str:
     if ok:
         return color("✓", Colors.GREEN)
@@ -507,6 +516,29 @@ def show_status(args):
             print("  Active:       (error reading sessions file)")
     else:
         print("  Active:       0")
+
+    # =========================================================================
+    # Skill Health
+    # =========================================================================
+    print()
+    print(color("◆ Skill Health", Colors.CYAN, Colors.BOLD))
+    if render_skill_health_status and SessionDB and SkillHealthStorage:
+        try:
+            db = SessionDB()
+            try:
+                skill_health_text = render_skill_health_status(
+                    SkillHealthStorage(session_db=db),
+                    config=config,
+                    limit=5,
+                )
+            finally:
+                db.close()
+            for line in skill_health_text.splitlines():
+                print(f"  {line}" if not line.startswith("Skill health:") else f"  {line}")
+        except Exception as exc:
+            print(f"  Skill health: unavailable ({exc})")
+    else:
+        print("  Skill health: unavailable")
 
     # =========================================================================
     # Deep checks

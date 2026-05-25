@@ -29,6 +29,15 @@ from hermes_cli.vercel_auth import describe_vercel_auth
 from hermes_constants import OPENROUTER_MODELS_URL
 from utils import base_url_host_matches
 
+try:
+    from hermes_state import SessionDB
+    from agent.skill_health.retention import doctor_skill_health
+    from agent.skill_health.storage import SkillHealthStorage
+except Exception:
+    SessionDB = None
+    SkillHealthStorage = None
+    doctor_skill_health = None
+
 
 _PROVIDER_ENV_HINTS = (
     "OPENROUTER_API_KEY",
@@ -1517,6 +1526,34 @@ def run_doctor(args):
         pass
     except Exception:
         pass
+
+    # =========================================================================
+    # Skill Health
+    # =========================================================================
+    print()
+    print(color("◆ Skill Health", Colors.CYAN, Colors.BOLD))
+    if doctor_skill_health and SessionDB and SkillHealthStorage:
+        try:
+            db = SessionDB()
+            try:
+                report = doctor_skill_health(
+                    SkillHealthStorage(session_db=db),
+                    config=cfg if isinstance(locals().get("cfg"), dict) else {},
+                )
+            finally:
+                db.close()
+            if report.get("status") == "ok":
+                check_ok("Skill-health subsystem ready")
+            elif report.get("status") == "disabled":
+                check_warn("Skill-health subsystem disabled")
+            else:
+                check_warn("Skill-health subsystem needs attention")
+            for issue in report.get("issues", []):
+                check_info(issue)
+        except Exception as exc:
+            check_warn("Skill-health doctor check failed", str(exc))
+    else:
+        check_warn("Skill-health doctor unavailable")
 
     # =========================================================================
     # Summary

@@ -33,7 +33,7 @@ T = TypeVar("T")
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -98,6 +98,84 @@ CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    parent_run_id TEXT,
+    source TEXT NOT NULL,
+    primary_skill_name TEXT,
+    toolsets_json TEXT NOT NULL DEFAULT '[]',
+    started_at REAL NOT NULL,
+    finished_at REAL,
+    outcome TEXT NOT NULL DEFAULT 'unknown',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    user_corrected INTEGER NOT NULL DEFAULT 0,
+    followup_needed INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY (parent_run_id) REFERENCES workflow_runs(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS skill_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    skill_name TEXT,
+    feedback_type TEXT NOT NULL,
+    excerpt TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS skill_patch_candidates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    resolved_at REAL,
+    resolution_notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS skill_health_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill_name TEXT NOT NULL,
+    computed_at REAL NOT NULL,
+    run_count_7d INTEGER NOT NULL DEFAULT 0,
+    run_count_30d INTEGER NOT NULL DEFAULT 0,
+    success_rate_7d REAL NOT NULL DEFAULT 0,
+    success_rate_30d REAL NOT NULL DEFAULT 0,
+    correction_rate_30d REAL NOT NULL DEFAULT 0,
+    retry_avg_30d REAL NOT NULL DEFAULT 0,
+    last_used_at REAL,
+    last_patched_at REAL,
+    trend TEXT NOT NULL DEFAULT 'unknown',
+    is_stale INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_session ON workflow_runs(session_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent ON workflow_runs(parent_run_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_skill ON workflow_runs(primary_skill_name);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_started ON workflow_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_events_run ON workflow_events(run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_skill_feedback_skill ON skill_feedback(skill_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_skill_feedback_run ON skill_feedback(run_id);
+CREATE INDEX IF NOT EXISTS idx_skill_patch_candidates_skill ON skill_patch_candidates(skill_name, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_skill_health_snapshots_skill ON skill_health_snapshots(skill_name, computed_at DESC);
 """
 
 FTS_SQL = """

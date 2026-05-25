@@ -1716,6 +1716,8 @@ class AIAgent:
             _agent_cfg = _load_agent_config()
         except Exception:
             _agent_cfg = {}
+        self._agent_cfg = _agent_cfg
+        self._skill_health_logger = None
         try:
             self._tool_guardrails = ToolCallGuardrailController(
                 ToolCallGuardrailConfig.from_mapping(
@@ -3815,6 +3817,95 @@ class AIAgent:
         if tool_call_id:
             metadata["tool_call_id"] = tool_call_id
         return {k: v for k, v in metadata.items() if v not in (None, "")}
+
+    def _create_skill_health_logger(self):
+        try:
+            from agent.skill_health.logger import SkillHealthLogger
+
+            return SkillHealthLogger.from_config(
+                config=getattr(self, "_agent_cfg", {}) or {},
+                session_db=self._session_db,
+                session_id=self.session_id,
+                platform=getattr(self, "platform", None),
+                parent_session_id=getattr(self, "_parent_session_id", None),
+                toolsets=getattr(self, "enabled_toolsets", None),
+                provider=getattr(self, "provider", None),
+                model=getattr(self, "model", None),
+            )
+        except Exception:
+            return None
+
+    def _skill_health_retry_total(self) -> int:
+        return int(
+            getattr(self, "_invalid_tool_retries", 0)
+            + getattr(self, "_invalid_json_retries", 0)
+            + getattr(self, "_empty_content_retries", 0)
+            + getattr(self, "_incomplete_scratchpad_retries", 0)
+            + getattr(self, "_codex_incomplete_retries", 0)
+            + getattr(self, "_thinking_prefill_retries", 0)
+        )
+
+    def _skill_health_on_tool_complete(self, function_name: str, function_args: Dict[str, Any], function_result: str) -> None:
+        logger_obj = getattr(self, "_skill_health_logger", None)
+        if not logger_obj or not getattr(logger_obj, "enabled", False):
+            return
+        if function_name == "skill_view":
+            skill_name = None
+            if isinstance(function_args, dict):
+                skill_name = function_args.get("name")
+            if skill_name:
+                logger_obj.log_skill_loaded(skill_name, payload={"tool_name": function_name})
+            return
+        if function_name == "skill_manage" and isinstance(function_args, dict):
+            action = str(function_args.get("action") or "")
+            skill_name = function_args.get("name")
+            if action in {"patch", "edit", "write_file", "remove_file"} and skill_name:
+                logger_obj.log_event("skill_patched", payload={"skill_name": skill_name, "action": action})
+                try:
+                    from agent.skill_health.patch_candidates import resolve_candidates_for_skill_patch
+                    from agent.skill_health.storage import SkillHealthStorage
+
+                    resolve_candidates_for_skill_patch(
+                        SkillHealthStorage(session_db=self._session_db),
+                        skill_name,
+                        patch_metadata={"action": action, "run_id": logger_obj.run_id},
+                    )
+                except Exception:
+                    pass
+
+    def _finalize_skill_health_run(self, *, result: Optional[Dict[str, Any]] = None, error: Exception | None = None) -> None:
+        logger_obj = getattr(self, "_skill_health_logger", None)
+        if not logger_obj or not getattr(logger_obj, "enabled", False):
+            return
+        retry_total = self._skill_health_retry_total()
+        while logger_obj.retry_count < retry_total:
+            logger_obj.mark_retry(reason="turn_retry_total")
+
+        metadata: Dict[str, Any] = {
+            "api_calls": (result or {}).get("api_calls", 0),
+            "completed": (result or {}).get("completed", False),
+            "interrupted": (result or {}).get("interrupted", False),
+            "partial": (result or {}).get("partial", False),
+            "turn_exit_reason": (result or {}).get("turn_exit_reason", ""),
+        }
+        if error is not None:
+            metadata["error_type"] = error.__class__.__name__
+            metadata["error"] = str(error)[:300]
+            logger_obj.finish_run(outcome="failure", metadata=metadata)
+            return
+
+        try:
+            from agent.skill_health.classifier import classify_run_outcome
+
+            outcome = classify_run_outcome(
+                result or {},
+                retry_count=retry_total,
+            )
+        except Exception:
+            outcome = "success"
+            if result and (result.get("interrupted") or result.get("partial") or not result.get("completed", False)):
+                outcome = "partial"
+        logger_obj.finish_run(outcome=outcome, metadata=metadata)
 
     def _apply_persist_user_message_override(self, messages: List[Dict]) -> None:
         """Rewrite the current-turn user message before persistence/return.
@@ -10124,6 +10215,11 @@ class AIAgent:
                     self.tool_complete_callback(tc.id, name, args, function_result)
                 except Exception as cb_err:
                     logging.debug(f"Tool complete callback error: {cb_err}")
+            if not blocked:
+                try:
+                    self._skill_health_on_tool_complete(name, args, function_result)
+                except Exception as cb_err:
+                    logging.debug(f"Skill health tool-complete hook error: {cb_err}")
 
             function_result = maybe_persist_tool_result(
                 content=function_result,
@@ -10512,6 +10608,11 @@ class AIAgent:
                     self.tool_complete_callback(tool_call.id, function_name, function_args, function_result)
                 except Exception as cb_err:
                     logging.debug(f"Tool complete callback error: {cb_err}")
+            if not _execution_blocked:
+                try:
+                    self._skill_health_on_tool_complete(function_name, function_args, function_result)
+                except Exception as cb_err:
+                    logging.debug(f"Skill health tool-complete hook error: {cb_err}")
 
             function_result = maybe_persist_tool_result(
                 content=function_result,
@@ -10838,6 +10939,26 @@ class AIAgent:
         self._persist_user_message_override = persist_user_message
         # Generate unique task_id if not provided to isolate VMs between concurrent tasks
         effective_task_id = task_id or str(uuid.uuid4())
+        self._skill_health_logger = self._create_skill_health_logger()
+        if self._skill_health_logger is not None:
+            self._skill_health_logger.start_run(
+                metadata={
+                    "task_id": effective_task_id,
+                    "history_messages": len(conversation_history or []),
+                }
+            )
+            try:
+                from agent.skill_health.corrections import record_user_correction_if_applicable
+                from agent.skill_health.storage import SkillHealthStorage
+
+                record_user_correction_if_applicable(
+                    SkillHealthStorage(session_db=self._session_db),
+                    session_id=self.session_id,
+                    text=user_message,
+                    current_run_id=getattr(self._skill_health_logger, "run_id", None),
+                )
+            except Exception:
+                pass
         # Expose the active task_id so tools running mid-turn (e.g. delegate_task
         # in delegate_tool.py) can identify this agent for the cross-agent file
         # state registry.  Set BEFORE any tool dispatch so snapshots taken at
@@ -14413,6 +14534,20 @@ class AIAgent:
             except Exception:
                 pass  # Background review is best-effort
 
+        try:
+            from agent.skill_health.proactive import maybe_get_skill_health_suggestion
+            from agent.skill_health.storage import SkillHealthStorage
+
+            _skill_health_suggestion = maybe_get_skill_health_suggestion(
+                SkillHealthStorage(session_db=self._session_db) if self._session_db else None,
+                config=getattr(self, "_agent_cfg", {}) or {},
+            )
+            if _skill_health_suggestion:
+                result["skill_health_suggestion"] = _skill_health_suggestion
+                result["final_response"] = (result.get("final_response") or "") + "\n\n" + _skill_health_suggestion
+        except Exception:
+            pass
+
         # Note: Memory provider on_session_end() + shutdown_all() are NOT
         # called here — run_conversation() is called once per user message in
         # multi-turn sessions. Shutting down after every turn would kill the
@@ -14435,6 +14570,11 @@ class AIAgent:
             )
         except Exception as exc:
             logger.warning("on_session_end hook failed: %s", exc)
+
+        try:
+            self._finalize_skill_health_run(result=result)
+        finally:
+            self._skill_health_logger = None
 
         return result
 

@@ -1113,6 +1113,20 @@ DEFAULT_CONFIG = {
         },
     },
 
+    # Workflow/skill telemetry used to identify stale or repeatedly failing
+    # skills.  This remains read-mostly in the MVP: disabled mode is a hard
+    # no-op for runtime writes, while status/doctor surfaces can still report
+    # that the feature is off.
+    "skill_health": {
+        "enabled": True,
+        "retention_days": 180,
+        "stale_after_days": 45,
+        "min_runs_for_trend": 3,
+        "correction_rate_warn": 0.20,
+        "repeated_failure_threshold": 3,
+        "proactive_suggestions": False,
+    },
+
     # Honcho AI-native memory -- reads ~/.honcho/config.json as single source of truth.
     # This section is only needed for hermes-specific overrides; everything else
     # (apiKey, workspace, peerName, sessions, enabled) comes from the global config.
